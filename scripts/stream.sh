@@ -209,6 +209,10 @@ if [[ "$HANDOVER_ROLE" == "PREPARE" ]]; then
     echo "HANDOVER_SESSION_ID is required for PREPARE role."
     exit 1
   fi
+  if [[ "$(get_handover_state)" != "$HANDOVER_SESSION_ID:PREPARING" ]]; then
+    echo "This prepare run has been superseded; exiting without taking over."
+    exit 0
+  fi
   echo "Prepared worker is ready; waiting for handover signal."
   set_handover_state "$HANDOVER_SESSION_ID:READY"
   READY_DEADLINE=$((SECONDS + 600))
@@ -237,6 +241,7 @@ done
 
 NEXT_SESSION_ID="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-$(date +%s)"
 echo "Dispatching prepared worker: $NEXT_SESSION_ID"
+set_handover_state "$NEXT_SESSION_ID:PREPARING"
 if ! dispatch_prepare "$NEXT_SESSION_ID"; then
   echo "Could not dispatch prepare worker; continuing current stream until its limit."
   while ffmpeg_check_health; do sleep 5; done
