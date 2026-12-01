@@ -96,3 +96,5 @@ jobs:
           echo "Workflow finished at $(date -u)"
           pgrep -a chrome || true
           pgrep -a ffmpeg || true
+          if [[ -f /tmp/pids-ffmpeg.log ]]; then tail -n 100 /tmp/pids-ffmpeg.log; fi
+          if [[ -f /tmp/pids-ffmpeg-progress ]]; then tail -n 20 /tmp/pids-ffmpeg-progress; fi
