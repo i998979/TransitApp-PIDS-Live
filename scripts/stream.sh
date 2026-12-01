@@ -68,12 +68,12 @@ dispatch_prepare() {
 
 dispatch_fallback() {
   local payload
-  payload="$(jq -nc --arg ref "$GITHUB_REF_NAME" '{ref:$ref}')"
+  payload="$(jq -nc --arg ref "$GITHUB_REF_NAME" '{ref:$ref,inputs:{handover_fallback:"true"}}')"
   curl --silent --show-error --fail "${api_headers[@]}" -X POST -H 'Content-Type: application/json' --data "$payload" "$API_BASE/actions/workflows/live.yml/dispatches" >/dev/null
 }
 
 # A scheduled or fallback Live run must not create a second stream chain.
-if [[ "$HANDOVER_ROLE" != "PREPARE" ]]; then
+if [[ "$HANDOVER_ROLE" != "PREPARE" && "${HANDOVER_FALLBACK:-false}" != "true" ]]; then
   ACTIVE_PREPARES="$(curl --silent --show-error --fail "${api_headers[@]}" "$API_BASE/actions/workflows/prepare.yml/runs?status=in_progress&per_page=100" | jq -r '.total_count // 0')"
   if (( ACTIVE_PREPARES > 0 )); then
     echo "A prepared worker chain is already active ($ACTIVE_PREPARES run(s)); skipping duplicate Live start."
