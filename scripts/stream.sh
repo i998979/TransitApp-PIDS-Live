@@ -171,7 +171,7 @@ start_ffmpeg() {
   : > "$FFMPEG_PROGRESS"
   ffmpeg \
     -hide_banner \
-    -loglevel warning \
+    -loglevel info \
     -nostats \
     -stats_period 5 \
     -progress "$FFMPEG_PROGRESS" \
