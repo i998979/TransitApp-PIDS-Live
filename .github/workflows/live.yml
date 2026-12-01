@@ -117,6 +117,9 @@ jobs:
             ~/.local/share/fonts
           key: pids-live-ubuntu-24-playwright-${{ env.PLAYWRIGHT_VERSION }}-chromium-${{ github.run_id }}-${{ github.run_attempt }}
 
+      - name: Validate stream script syntax
+        run: bash -n ./scripts/stream.sh
+
       - name: Start browser capture and stream
         run: bash ./scripts/stream.sh
 
