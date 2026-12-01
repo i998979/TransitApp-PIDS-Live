@@ -2,6 +2,12 @@ name: PIDS YouTube Live
 
 on:
   workflow_dispatch:
+    inputs:
+      handover_fallback:
+        description: "Allow fallback while a prepare worker is finishing"
+        required: false
+        default: "false"
+        type: string
   schedule:
     - cron: "0 */6 * * *"
 
@@ -25,6 +31,7 @@ jobs:
       FPS: "30"
       SESSION_MINUTES: "15"
       HANDOVER_LEAD_MINUTES: "5"
+      HANDOVER_FALLBACK: ${{ inputs.handover_fallback || 'false' }}
       GH_HANDOVER_TOKEN: ${{ secrets.GH_HANDOVER_TOKEN }}
       PLAYWRIGHT_VERSION: "1.56.1"
 
