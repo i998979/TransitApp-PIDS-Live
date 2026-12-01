@@ -72,6 +72,15 @@ dispatch_fallback() {
   curl --silent --show-error --fail "${api_headers[@]}" -X POST -H 'Content-Type: application/json' --data "$payload" "$API_BASE/actions/workflows/live.yml/dispatches" >/dev/null
 }
 
+# A scheduled or fallback Live run must not create a second stream chain.
+if [[ "$HANDOVER_ROLE" != "PREPARE" ]]; then
+  ACTIVE_PREPARES="$(curl --silent --show-error --fail "${api_headers[@]}" "$API_BASE/actions/workflows/prepare.yml/runs?status=in_progress&per_page=100" | jq -r '.total_count // 0')"
+  if (( ACTIVE_PREPARES > 0 )); then
+    echo "A prepared worker chain is already active ($ACTIVE_PREPARES run(s)); skipping duplicate Live start."
+    exit 0
+  fi
+fi
+
 # Prepare the virtual audio output and display server.
 export XDG_RUNTIME_DIR="${RUNNER_TEMP:-/tmp}/pids-audio-runtime"
 mkdir -p "$XDG_RUNTIME_DIR"
@@ -122,11 +131,50 @@ DURATION_SECONDS=$((SESSION_MINUTES * 60))
 LEAD_SECONDS=$((HANDOVER_LEAD_MINUTES * 60))
 PREPARE_AT=$((DURATION_SECONDS - LEAD_SECONDS))
 
+FFMPEG_LOG="/tmp/pids-ffmpeg.log"
+FFMPEG_PROGRESS="/tmp/pids-ffmpeg-progress"
+
+ffmpeg_is_running() {
+  local process_state
+  process_state="$(ps -o stat= -p "$FFMPEG_PID" 2>/dev/null | tr -d '[:space:]' || true)"
+  [[ -n "$process_state" && "$process_state" != Z* ]]
+}
+
+ffmpeg_check_health() {
+  local status=0
+  if ! ffmpeg_is_running; then
+    wait "$FFMPEG_PID" || status=$?
+    echo "FFmpeg exited (status $status)."
+    FFMPEG_PID=""
+    return 1
+  fi
+
+  local now last_progress
+  now="$(date +%s)"
+  if [[ -f "$FFMPEG_PROGRESS" ]]; then
+    last_progress="$(stat -c %Y "$FFMPEG_PROGRESS")"
+    if (( now - last_progress > 90 )); then
+      echo "FFmpeg progress has stalled for more than 90 seconds; stopping it."
+      kill "$FFMPEG_PID" 2>/dev/null || true
+      sleep 2
+      kill -KILL "$FFMPEG_PID" 2>/dev/null || true
+      wait "$FFMPEG_PID" || true
+      FFMPEG_PID=""
+      return 1
+    fi
+  fi
+  return 0
+}
+
 start_ffmpeg() {
+  : > "$FFMPEG_LOG"
+  : > "$FFMPEG_PROGRESS"
   ffmpeg \
     -hide_banner \
     -loglevel warning \
-    -stats \
+    -nostats \
+    -stats_period 5 \
+    -progress "$FFMPEG_PROGRESS" \
     -thread_queue_size 512 \
     -f x11grab \
     -draw_mouse 0 \
@@ -150,8 +198,9 @@ start_ffmpeg() {
     -c:a aac \
     -b:a 128k \
     -ar 44100 \
+    -rw_timeout 15000000 \
     -f flv \
-    "$RTMP_URL" &
+    "$RTMP_URL" 2>>"$FFMPEG_LOG" &
   FFMPEG_PID=$!
 }
 
@@ -178,9 +227,9 @@ fi
 
 STARTED_AT=$SECONDS
 while (( SECONDS - STARTED_AT < PREPARE_AT )); do
-  if ! kill -0 "$FFMPEG_PID" 2>/dev/null; then
-    wait "$FFMPEG_PID"
-    echo "FFmpeg exited before handover window."
+  if ! ffmpeg_check_health; then
+    echo "FFmpeg failed before the handover window."
+    dispatch_fallback || true
     exit 1
   fi
   sleep 5
@@ -190,8 +239,7 @@ NEXT_SESSION_ID="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-$(date +%s)"
 echo "Dispatching prepared worker: $NEXT_SESSION_ID"
 if ! dispatch_prepare "$NEXT_SESSION_ID"; then
   echo "Could not dispatch prepare worker; continuing current stream until its limit."
-  while kill -0 "$FFMPEG_PID" 2>/dev/null; do sleep 5; done
-  wait "$FFMPEG_PID"
+  while ffmpeg_check_health; do sleep 5; done
   dispatch_fallback
   exit 0
 fi
@@ -203,9 +251,9 @@ while (( SECONDS < READY_DEADLINE )); do
     READY=1
     break
   fi
-  if ! kill -0 "$FFMPEG_PID" 2>/dev/null; then
-    wait "$FFMPEG_PID"
-    echo "Current FFmpeg ended while waiting for the next worker."
+  if ! ffmpeg_check_health; then
+    echo "Current FFmpeg failed while waiting for the next worker."
+    dispatch_fallback || true
     exit 1
   fi
   sleep 3
@@ -222,7 +270,6 @@ if (( READY )); then
 fi
 
 echo "Next worker did not become ready in time; retaining current stream."
-while kill -0 "$FFMPEG_PID" 2>/dev/null; do sleep 5; done
-wait "$FFMPEG_PID"
+while ffmpeg_check_health; do sleep 5; done
 dispatch_fallback
 echo "Fallback live worker queued."
