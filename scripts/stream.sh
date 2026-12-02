@@ -40,8 +40,10 @@ API_BASE="https://api.github.com/repos/$GITHUB_REPOSITORY"
 VARIABLE_URL="$API_BASE/actions/variables/PIDS_HANDOVER_STATE"
 api_headers=(-H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GH_HANDOVER_TOKEN" -H "X-GitHub-Api-Version: 2022-11-28")
 
+CURL_RETRY=(--connect-timeout 10 --max-time 30 --retry 3 --retry-delay 2 --retry-all-errors)
+
 get_handover_state() {
-  curl --silent --show-error --fail "${api_headers[@]}" "$VARIABLE_URL" | jq -r '.value // ""'
+  curl --silent --show-error --fail "${CURL_RETRY[@]}" "${api_headers[@]}" "$VARIABLE_URL" | jq -er '.value'
 }
 
 set_handover_state() {
@@ -49,9 +51,9 @@ set_handover_state() {
   local payload
   payload="$(jq -nc --arg name "PIDS_HANDOVER_STATE" --arg value "$value" '{name:$name,value:$value}')"
   local code
-  code="$(curl --silent --show-error "${api_headers[@]}" -o /tmp/pids-variable-response.json -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' --data "$payload" "$VARIABLE_URL")"
+  code="$(curl --silent --show-error "${CURL_RETRY[@]}" "${api_headers[@]}" -o /tmp/pids-variable-response.json -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' --data "$payload" "$VARIABLE_URL")"
   if [[ "$code" == "404" ]]; then
-    curl --silent --show-error --fail "${api_headers[@]}" -X POST -H 'Content-Type: application/json' --data "$payload" "$API_BASE/actions/variables" >/dev/null
+    curl --silent --show-error --fail "${CURL_RETRY[@]}" "${api_headers[@]}" -X POST -H 'Content-Type: application/json' --data "$payload" "$API_BASE/actions/variables" >/dev/null
   elif [[ "$code" != "204" ]]; then
     cat /tmp/pids-variable-response.json
     echo "Failed to update handover variable (HTTP $code)."
@@ -63,7 +65,7 @@ dispatch_prepare() {
   local session_id="$1"
   local payload
   payload="$(jq -nc --arg ref "$GITHUB_REF_NAME" --arg session_id "$session_id" '{ref:$ref,inputs:{session_id:$session_id}}')"
-  curl --silent --show-error --fail "${api_headers[@]}" -X POST -H 'Content-Type: application/json' --data "$payload" "$API_BASE/actions/workflows/prepare.yml/dispatches" >/dev/null
+  curl --silent --show-error --fail "${CURL_RETRY[@]}" "${api_headers[@]}" -X POST -H 'Content-Type: application/json' --data "$payload" "$API_BASE/actions/workflows/prepare.yml/dispatches" >/dev/null
 }
 
 dispatch_fallback() {
@@ -74,7 +76,7 @@ dispatch_fallback() {
 
 # A scheduled or fallback Live run must not create a second stream chain.
 if [[ "$HANDOVER_ROLE" != "PREPARE" && "${HANDOVER_FALLBACK:-false}" != "true" ]]; then
-  ACTIVE_PREPARES="$(curl --silent --show-error --fail "${api_headers[@]}" "$API_BASE/actions/workflows/prepare.yml/runs?status=in_progress&per_page=100" | jq -r '.total_count // 0')"
+  ACTIVE_PREPARES="$(curl --silent --show-error --fail "${CURL_RETRY[@]}" "${api_headers[@]}" "$API_BASE/actions/workflows/prepare.yml/runs?status=in_progress&per_page=100" | jq -r '.total_count // 0')"
   if (( ACTIVE_PREPARES > 0 )); then
     echo "A prepared worker chain is already active ($ACTIVE_PREPARES run(s)); skipping duplicate Live start."
     exit 0
@@ -230,9 +232,14 @@ else
 fi
 
 STARTED_AT=$SECONDS
-while (( SECONDS - STARTED_AT < PREPARE_AT )); do
+PREPARE_DISPATCH_AFTER=60
+HANDOVER_AT=$((STARTED_AT + PREPARE_AT))
+READY_DEADLINE=$((STARTED_AT + DURATION_SECONDS - 60))
+
+# Start preparing the next runner early; its browser/audio setup can take several minutes.
+while (( SECONDS - STARTED_AT < PREPARE_DISPATCH_AFTER )); do
   if ! ffmpeg_check_health; then
-    echo "FFmpeg failed before the handover window."
+    echo "FFmpeg failed before prepare dispatch."
     dispatch_fallback || true
     exit 1
   fi
@@ -240,16 +247,26 @@ while (( SECONDS - STARTED_AT < PREPARE_AT )); do
 done
 
 NEXT_SESSION_ID="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-$(date +%s)"
-echo "Dispatching prepared worker: $NEXT_SESSION_ID"
+echo "Dispatching prepared worker early: $NEXT_SESSION_ID"
 set_handover_state "$NEXT_SESSION_ID:PREPARING"
 if ! dispatch_prepare "$NEXT_SESSION_ID"; then
-  echo "Could not dispatch prepare worker; continuing current stream until its limit."
+  echo "Could not dispatch prepare worker; retaining current stream until its limit."
   while ffmpeg_check_health; do sleep 5; done
   dispatch_fallback
   exit 0
 fi
 
-READY_DEADLINE=$((SECONDS + 240))
+# Keep the current stream alive until the planned handover time.
+while (( SECONDS < HANDOVER_AT )); do
+  if ! ffmpeg_check_health; then
+    echo "Current FFmpeg failed before the handover window."
+    dispatch_fallback || true
+    exit 1
+  fi
+  sleep 5
+done
+
+# Give the prepared runner nearly the entire remaining session to become READY.
 READY=0
 while (( SECONDS < READY_DEADLINE )); do
   if [[ "$(get_handover_state 2>/dev/null || true)" == "$NEXT_SESSION_ID:READY" ]]; then
@@ -274,7 +291,7 @@ if (( READY )); then
   exit 0
 fi
 
-echo "Next worker did not become ready in time; retaining current stream."
+echo "Next worker did not become ready before the safety deadline; retaining current stream."
 while ffmpeg_check_health; do sleep 5; done
 dispatch_fallback
 echo "Fallback live worker queued."
