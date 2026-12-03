@@ -264,9 +264,9 @@ if [[ "$HANDOVER_ROLE" == "PREPARE" ]]; then
     sleep 3
   done
   echo "Handover received; starting FFmpeg."
-  start_ffmpeg
+  start_ffmpeg "$DURATION_SECONDS"
 else
-  start_ffmpeg
+  start_ffmpeg "$DURATION_SECONDS"
 fi
 
 STARTED_AT=$SECONDS
@@ -290,7 +290,13 @@ echo "Dispatching prepared worker early: $NEXT_SESSION_ID"
 set_handover_state "$NEXT_SESSION_ID:PREPARING"
 if ! dispatch_prepare "$NEXT_SESSION_ID"; then
   echo "Could not dispatch prepare worker; retaining current stream until its limit."
-  while ffmpeg_check_health; do sleep 5; done
+  while (( SECONDS < SESSION_DEADLINE )); do
+    if ! ffmpeg_check_health && ! restart_ffmpeg; then
+      echo "FFmpeg failed and recovery was unsuccessful."
+      break
+    fi
+    sleep 5
+  done
   dispatch_fallback
   exit 0
 fi
