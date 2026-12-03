@@ -1,6 +1,9 @@
 name: PIDS YouTube Live
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       handover_fallback:
