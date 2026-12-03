@@ -13,6 +13,8 @@ set -Eeuo pipefail
 : "${HANDOVER_LEAD_MINUTES:=5}"
 : "${HANDOVER_ROLE:=ACTIVE}"
 : "${HANDOVER_SESSION_ID:=}"
+: "${MAX_FFMPEG_RESTARTS:=3}"
+: "${FFMPEG_RESTART_DELAY:=5}"
 
 if [[ ! "$YOUTUBE_STREAM_KEY" =~ ^[A-Za-z0-9_-]+$ ]]; then
   echo "Stream key contains unexpected characters; refusing to continue."
@@ -98,6 +100,7 @@ Xvfb "$DISPLAY" -screen 0 "${VIDEO_WIDTH}x${VIDEO_HEIGHT}x24" -ac +extension RAN
 XVFB_PID=$!
 FFMPEG_PID=""
 BROWSER_PID=""
+FFMPEG_RESTARTS=0
 
 cleanup() {
   set +e
@@ -185,7 +188,7 @@ start_ffmpeg() {
     -i "${DISPLAY}.0" \
     -f pulse \
     -i "$AUDIO_SOURCE" \
-    -t "$DURATION_SECONDS" \
+    -t "$1" \
     -map 0:v:0 \
     -map 1:a:0 \
     -c:v libx264 \
@@ -204,6 +207,41 @@ start_ffmpeg() {
     -f flv \
     "$RTMP_URL" 2>>"$FFMPEG_LOG" &
   FFMPEG_PID=$!
+}
+
+restart_ffmpeg() {
+  local remaining delay status
+  while (( FFMPEG_RESTARTS < MAX_FFMPEG_RESTARTS )); do
+    remaining=$((SESSION_DEADLINE - SECONDS))
+    if (( remaining <= 0 )); then
+      echo "No session time remains; cannot restart FFmpeg."
+      return 1
+    fi
+
+    FFMPEG_RESTARTS=$((FFMPEG_RESTARTS + 1))
+    delay=$((FFMPEG_RESTART_DELAY * (2 ** (FFMPEG_RESTARTS - 1))))
+    echo "Attempting FFmpeg recovery ($FFMPEG_RESTARTS/$MAX_FFMPEG_RESTARTS) in ${delay}s; ${remaining}s remain."
+    tail -n 30 "$FFMPEG_LOG" || true
+    sleep "$delay"
+
+    remaining=$((SESSION_DEADLINE - SECONDS))
+    (( remaining > 0 )) || return 1
+    start_ffmpeg "$remaining"
+    sleep 8
+    if ffmpeg_is_running; then
+      echo "FFmpeg recovery process started."
+      return 0
+    fi
+
+    wait "$FFMPEG_PID" || status=$?
+    status=${status:-unknown}
+    echo "FFmpeg recovery attempt exited (status $status)."
+    FFMPEG_PID=""
+    unset status
+  done
+
+  echo "FFmpeg recovery attempts exhausted."
+  return 1
 }
 
 if [[ "$HANDOVER_ROLE" == "PREPARE" ]]; then
@@ -226,20 +264,21 @@ if [[ "$HANDOVER_ROLE" == "PREPARE" ]]; then
     sleep 3
   done
   echo "Handover received; starting FFmpeg."
-  start_ffmpeg
+  start_ffmpeg "$DURATION_SECONDS"
 else
-  start_ffmpeg
+  start_ffmpeg "$DURATION_SECONDS"
 fi
 
 STARTED_AT=$SECONDS
+SESSION_DEADLINE=$((STARTED_AT + DURATION_SECONDS))
 PREPARE_DISPATCH_AFTER=60
 HANDOVER_AT=$((STARTED_AT + PREPARE_AT))
 READY_DEADLINE=$((STARTED_AT + DURATION_SECONDS - 60))
 
 # Start preparing the next runner early; its browser/audio setup can take several minutes.
 while (( SECONDS - STARTED_AT < PREPARE_DISPATCH_AFTER )); do
-  if ! ffmpeg_check_health; then
-    echo "FFmpeg failed before prepare dispatch."
+  if ! ffmpeg_check_health && ! restart_ffmpeg; then
+    echo "FFmpeg failed before prepare dispatch and recovery was unsuccessful."
     dispatch_fallback || true
     exit 1
   fi
@@ -251,15 +290,21 @@ echo "Dispatching prepared worker early: $NEXT_SESSION_ID"
 set_handover_state "$NEXT_SESSION_ID:PREPARING"
 if ! dispatch_prepare "$NEXT_SESSION_ID"; then
   echo "Could not dispatch prepare worker; retaining current stream until its limit."
-  while ffmpeg_check_health; do sleep 5; done
+  while (( SECONDS < SESSION_DEADLINE )); do
+    if ! ffmpeg_check_health && ! restart_ffmpeg; then
+      echo "FFmpeg failed and recovery was unsuccessful."
+      break
+    fi
+    sleep 5
+  done
   dispatch_fallback
   exit 0
 fi
 
 # Keep the current stream alive until the planned handover time.
 while (( SECONDS < HANDOVER_AT )); do
-  if ! ffmpeg_check_health; then
-    echo "Current FFmpeg failed before the handover window."
+  if ! ffmpeg_check_health && ! restart_ffmpeg; then
+    echo "Current FFmpeg failed before the handover window; recovery was unsuccessful."
     dispatch_fallback || true
     exit 1
   fi
@@ -273,8 +318,8 @@ while (( SECONDS < READY_DEADLINE )); do
     READY=1
     break
   fi
-  if ! ffmpeg_check_health; then
-    echo "Current FFmpeg failed while waiting for the next worker."
+  if ! ffmpeg_check_health && ! restart_ffmpeg; then
+    echo "Current FFmpeg failed while waiting for the next worker; recovery was unsuccessful."
     dispatch_fallback || true
     exit 1
   fi
@@ -292,6 +337,12 @@ if (( READY )); then
 fi
 
 echo "Next worker did not become ready before the safety deadline; retaining current stream."
-while ffmpeg_check_health; do sleep 5; done
+while (( SECONDS < SESSION_DEADLINE )); do
+  if ! ffmpeg_check_health && ! restart_ffmpeg; then
+    echo "FFmpeg failed and recovery was unsuccessful."
+    break
+  fi
+  sleep 5
+done
 dispatch_fallback
 echo "Fallback live worker queued."
