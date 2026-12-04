@@ -273,6 +273,10 @@ if [[ "$HANDOVER_ROLE" == "PREPARE" ]]; then
     tail -n 80 "$FFMPEG_LOG" || true
     exit 1
   fi
+  if [[ "$(get_handover_state 2>/dev/null || true)" != "$HANDOVER_SESSION_ID:GO" ]]; then
+    echo "Handover was aborted before ACTIVE confirmation; refusing to claim the stream."
+    exit 1
+  fi
   set_handover_state "$HANDOVER_SESSION_ID:ACTIVE"
   echo "New worker reported ACTIVE."
 else
@@ -327,8 +331,35 @@ while true; do
     wait "$FFMPEG_PID" || true
     FFMPEG_PID=""
     set_handover_state "$NEXT_SESSION_ID:GO"
-    echo "Handover GO sent; next worker will report ACTIVE after FFmpeg starts."
-    exit 0
+    echo "Handover GO sent; waiting for the new worker to confirm ACTIVE."
+    ACTIVE_DEADLINE=$((SECONDS + 90))
+    while (( SECONDS < ACTIVE_DEADLINE )); do
+      CURRENT_STATE="$(get_handover_state 2>/dev/null || true)"
+      if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:ACTIVE" ]]; then
+        echo "New worker confirmed ACTIVE; ending this worker."
+        exit 0
+      fi
+      if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:FAILED" ]]; then
+        echo "New worker failed after GO; reclaiming the stream on this worker."
+        break
+      fi
+      sleep 3
+    done
+    CURRENT_STATE="$(get_handover_state 2>/dev/null || true)"
+    if [[ "$CURRENT_STATE" != "$NEXT_SESSION_ID:ACTIVE" ]]; then
+      echo "New worker did not confirm ACTIVE; reclaiming the stream."
+      set_handover_state "$NEXT_SESSION_ID:ABORTED"
+      FFMPEG_RESTARTS=0
+      if ! restart_ffmpeg; then
+        echo "Unable to reclaim the stream after failed handover."
+        dispatch_fallback || true
+        exit 1
+      fi
+      # Continue as the active worker and start another prepare cycle.
+      HANDOVER_ROLE="ACTIVE"
+      STARTED_AT=$SECONDS
+      HANDOVER_AT=$((STARTED_AT + PREPARE_AT))
+    fi
   fi
 
   if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:FAILED" ]]; then
