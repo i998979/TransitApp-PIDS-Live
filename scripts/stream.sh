@@ -357,8 +357,19 @@ while true; do
       fi
       # Continue as the active worker and start another prepare cycle.
       HANDOVER_ROLE="ACTIVE"
-      STARTED_AT=$SECONDS
-      HANDOVER_AT=$((STARTED_AT + PREPARE_AT))
+      NEXT_SESSION_ID="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-recovery-$(date +%s)"
+      set_handover_state "$NEXT_SESSION_ID:PREPARING"
+      while ! dispatch_prepare "$NEXT_SESSION_ID"; do
+        echo "Recovery prepare dispatch failed; retrying in 30s."
+        if ! ffmpeg_check_health && ! restart_ffmpeg; then
+          echo "Stream failed while retrying recovery dispatch."
+          dispatch_fallback || true
+          exit 1
+        fi
+        sleep 30
+      done
+      echo "Recovered stream is active; prepare retry dispatched: $NEXT_SESSION_ID"
+      continue
     fi
   fi
 
