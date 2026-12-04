@@ -13,8 +13,14 @@ set -Eeuo pipefail
 : "${HANDOVER_LEAD_MINUTES:=5}"
 : "${HANDOVER_ROLE:=ACTIVE}"
 : "${HANDOVER_SESSION_ID:=}"
+: "${HANDOVER_ENDPOINT:=PRIMARY}"
 : "${MAX_FFMPEG_RESTARTS:=3}"
 : "${FFMPEG_RESTART_DELAY:=5}"
+
+if [[ "$HANDOVER_ENDPOINT" != "PRIMARY" && "$HANDOVER_ENDPOINT" != "BACKUP" ]]; then
+  echo "HANDOVER_ENDPOINT must be PRIMARY or BACKUP."
+  exit 1
+fi
 
 if [[ ! "$YOUTUBE_STREAM_KEY" =~ ^[A-Za-z0-9_-]+$ ]]; then
   echo "Stream key contains unexpected characters; refusing to continue."
@@ -65,14 +71,15 @@ set_handover_state() {
 
 dispatch_prepare() {
   local session_id="$1"
+  local endpoint="$2"
   local payload
-  payload="$(jq -nc --arg ref "$GITHUB_REF_NAME" --arg session_id "$session_id" '{ref:$ref,inputs:{session_id:$session_id}}')"
+  payload="$(jq -nc --arg ref "$GITHUB_REF_NAME" --arg session_id "$session_id" --arg endpoint "$endpoint" '{ref:$ref,inputs:{session_id:$session_id,endpoint:$endpoint}}')"
   curl --silent --show-error --fail "${CURL_RETRY[@]}" "${api_headers[@]}" -X POST -H 'Content-Type: application/json' --data "$payload" "$API_BASE/actions/workflows/prepare.yml/dispatches" >/dev/null
 }
 
 dispatch_fallback() {
   local payload
-  payload="$(jq -nc --arg ref "$GITHUB_REF_NAME" '{ref:$ref,inputs:{handover_fallback:"true"}}')"
+  payload="$(jq -nc --arg ref "$GITHUB_REF_NAME" --arg endpoint "$ACTIVE_ENDPOINT" '{ref:$ref,inputs:{handover_fallback:"true",handover_endpoint:$endpoint}}')"
   curl --silent --show-error --fail "${api_headers[@]}" -X POST -H 'Content-Type: application/json' --data "$payload" "$API_BASE/actions/workflows/live.yml/dispatches" >/dev/null
 }
 
@@ -131,7 +138,11 @@ BROWSER_PID=$!
 echo "Waiting for the PIDS page to render..."
 sleep 25
 
-RTMP_URL="rtmps://a.rtmps.youtube.com:443/live2/${YOUTUBE_STREAM_KEY}"
+case "$HANDOVER_ENDPOINT" in
+  PRIMARY) RTMP_URL="rtmps://a.rtmps.youtube.com:443/live2/${YOUTUBE_STREAM_KEY}" ;;
+  BACKUP) RTMP_URL="rtmps://b.rtmps.youtube.com:443/live2?backup=1/${YOUTUBE_STREAM_KEY}" ;;
+esac
+ACTIVE_ENDPOINT="$HANDOVER_ENDPOINT"
 DURATION_SECONDS=$((SESSION_MINUTES * 60))
 LEAD_SECONDS=$((HANDOVER_LEAD_MINUTES * 60))
 PREPARE_AT=$((DURATION_SECONDS - LEAD_SECONDS))
@@ -250,35 +261,160 @@ if [[ "$HANDOVER_ROLE" == "PREPARE" ]]; then
   pactl info >/dev/null
   ffmpeg -hide_banner -loglevel error -f x11grab -video_size "${VIDEO_WIDTH}x${VIDEO_HEIGHT}" -framerate 5 -i "${DISPLAY}.0" -f pulse -i "$AUDIO_SOURCE" -t 2 -f null - >/tmp/pids-smoke-test.log 2>&1 || { cat /tmp/pids-smoke-test.log; echo "Local video/audio capture test failed."; exit 1; }
   kill -0 "$BROWSER_PID" || { echo "Chromium exited after capture test."; exit 1; }
-  echo "Capture stack passed; advertising READY."
+  echo "Local capture passed; starting a parallel RTMPS backup ingest before READY."
+  start_ffmpeg
+  sleep 15
+  if ! ffmpeg_is_running || ! grep -q 'out_time=' "$FFMPEG_PROGRESS" || ! grep -Eq '^total_size=[1-9][0-9]*
+else
+  start_ffmpeg
+fi
+
+STARTED_AT=$SECONDS
+PREPARE_DISPATCH_AFTER=60
+HANDOVER_AT=$((STARTED_AT + PREPARE_AT))
+
+# Start preparing the next runner early; its browser/audio setup can take several minutes.
+while (( SECONDS - STARTED_AT < PREPARE_DISPATCH_AFTER )); do
+  if ! ffmpeg_check_health && ! restart_ffmpeg; then
+    echo "FFmpeg failed before prepare dispatch and recovery was unsuccessful."
+    dispatch_fallback || true
+    exit 1
+  fi
+  sleep 5
+done
+
+if [[ "$ACTIVE_ENDPOINT" == "PRIMARY" ]]; then NEXT_ENDPOINT="BACKUP"; else NEXT_ENDPOINT="PRIMARY"; fi
+NEXT_SESSION_ID="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-$(date +%s)"
+echo "Dispatching prepared worker for $NEXT_ENDPOINT ingest: $NEXT_SESSION_ID"
+set_handover_state "$NEXT_SESSION_ID:PREPARING"
+while ! dispatch_prepare "$NEXT_SESSION_ID" "$NEXT_ENDPOINT"; do
+  echo "Could not dispatch prepare worker; keeping current stream alive and retrying in 30s."
+  if ! ffmpeg_check_health && ! restart_ffmpeg; then
+    echo "FFmpeg failed while prepare dispatch was unavailable; recovery was unsuccessful."
+    dispatch_fallback || true
+    exit 1
+  fi
+  sleep 30
+done
+
+# Keep the current stream alive until the planned handover time.
+while (( SECONDS < HANDOVER_AT )); do
+  if ! ffmpeg_check_health && ! restart_ffmpeg; then
+    echo "Current FFmpeg failed before the handover window; recovery was unsuccessful."
+    dispatch_fallback || true
+    exit 1
+  fi
+  sleep 5
+done
+
+# Do not relinquish the current stream until the next worker has passed
+# local capture checks. Failed prepare runs are retried with fresh session IDs.
+PREPARE_FAILURES=0
+while true; do
+  CURRENT_STATE="$(get_handover_state 2>/dev/null || true)"
+  if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:READY" ]]; then
+    echo "Next worker passed preparation; handing over."
+    kill "$FFMPEG_PID"
+    wait "$FFMPEG_PID" || true
+    FFMPEG_PID=""
+    set_handover_state "$NEXT_SESSION_ID:GO"
+    echo "Handover GO sent; waiting for the new worker to confirm ACTIVE."
+    ACTIVE_DEADLINE=$((SECONDS + 90))
+    while (( SECONDS < ACTIVE_DEADLINE )); do
+      CURRENT_STATE="$(get_handover_state 2>/dev/null || true)"
+      if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:ACTIVE" ]]; then
+        echo "New worker confirmed ACTIVE; ending this worker."
+        exit 0
+      fi
+      if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:FAILED" ]]; then
+        echo "New worker failed after GO; reclaiming the stream on this worker."
+        break
+      fi
+      sleep 3
+    done
+    CURRENT_STATE="$(get_handover_state 2>/dev/null || true)"
+    if [[ "$CURRENT_STATE" != "$NEXT_SESSION_ID:ACTIVE" ]]; then
+      echo "New worker did not confirm ACTIVE; reclaiming the stream."
+      set_handover_state "$NEXT_SESSION_ID:ABORTED"
+      FFMPEG_RESTARTS=0
+      if ! restart_ffmpeg; then
+        echo "Unable to reclaim the stream after failed handover."
+        dispatch_fallback || true
+        exit 1
+      fi
+      # Continue as the active worker and start another prepare cycle.
+      HANDOVER_ROLE="ACTIVE"
+      NEXT_SESSION_ID="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-recovery-$(date +%s)"
+      set_handover_state "$NEXT_SESSION_ID:PREPARING"
+      while ! dispatch_prepare "$NEXT_SESSION_ID" "$NEXT_ENDPOINT"; do
+        echo "Recovery prepare dispatch failed; retrying in 30s."
+        if ! ffmpeg_check_health && ! restart_ffmpeg; then
+          echo "Stream failed while retrying recovery dispatch."
+          dispatch_fallback || true
+          exit 1
+        fi
+        sleep 30
+      done
+      echo "Recovered stream is active; prepare retry dispatched: $NEXT_SESSION_ID"
+      continue
+    fi
+  fi
+
+  if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:FAILED" ]]; then
+    PREPARE_FAILURES=$((PREPARE_FAILURES + 1))
+    echo "Prepare attempt $PREPARE_FAILURES failed; retaining current stream."
+    NEXT_SESSION_ID="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-retry-${PREPARE_FAILURES}-$(date +%s)"
+    set_handover_state "$NEXT_SESSION_ID:PREPARING"
+    while ! dispatch_prepare "$NEXT_SESSION_ID" "$NEXT_ENDPOINT"; do
+      echo "Prepare dispatch failed; retrying in 30s while current stream remains active."
+      if ! ffmpeg_check_health && ! restart_ffmpeg; then
+        echo "Current stream recovery failed; cannot safely hand over."
+        exit 1
+      fi
+      sleep 30
+    done
+    continue
+  fi
+
+  if ! ffmpeg_check_health && ! restart_ffmpeg; then
+    echo "Current FFmpeg failed while waiting for the next worker; recovery was unsuccessful."
+    dispatch_fallback || true
+    exit 1
+  fi
+  sleep 3
+done
+ "$FFMPEG_PROGRESS"; then
+    echo "Backup ingest did not demonstrate successful output before handover."
+    tail -n 100 "$FFMPEG_LOG" || true
+    exit 1
+  fi
+  echo "Backup RTMPS output is connected and transmitting data; advertising READY."
   set_handover_state "$HANDOVER_SESSION_ID:READY"
   READY_DEADLINE=$((SECONDS + 600))
-  until [[ "$(get_handover_state)" == "$HANDOVER_SESSION_ID:GO" ]]; do
+  while true; do
     current_state="$(get_handover_state 2>/dev/null || true)"
-    if [[ "$current_state" == "$HANDOVER_SESSION_ID:FAILED" ]]; then
-      echo "Coordinator marked this prepare session FAILED."
+    if [[ "$current_state" == "$HANDOVER_SESSION_ID:GO" ]]; then break; fi
+    if [[ "$current_state" == "$HANDOVER_SESSION_ID:FAILED" || "$current_state" == "$HANDOVER_SESSION_ID:ABORTED" ]]; then
+      echo "Coordinator aborted this prepared ingest ($current_state)."
       exit 1
     fi
     if (( SECONDS >= READY_DEADLINE )); then
       echo "Timed out waiting for handover GO signal."
       exit 1
     fi
+    if ! ffmpeg_check_health; then
+      echo "Backup ingest failed while waiting for GO."
+      tail -n 100 "$FFMPEG_LOG" || true
+      exit 1
+    fi
     sleep 3
   done
-  echo "Handover received; starting FFmpeg."
-  start_ffmpeg
-  sleep 15
-  if ! ffmpeg_is_running || ! grep -q 'out_time=' "$FFMPEG_PROGRESS"; then
-    echo "New FFmpeg did not become healthy after GO."
-    tail -n 80 "$FFMPEG_LOG" || true
-    exit 1
-  fi
   if [[ "$(get_handover_state 2>/dev/null || true)" != "$HANDOVER_SESSION_ID:GO" ]]; then
-    echo "Handover was aborted before ACTIVE confirmation; refusing to claim the stream."
+    echo "Handover was aborted; refusing to claim the stream."
     exit 1
   fi
   set_handover_state "$HANDOVER_SESSION_ID:ACTIVE"
-  echo "New worker reported ACTIVE."
+  echo "Backup ingest worker reported ACTIVE; continuing on $HANDOVER_ENDPOINT."
 else
   start_ffmpeg
 fi
