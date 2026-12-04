@@ -105,7 +105,7 @@ jobs:
           API="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/variables/PIDS_HANDOVER_STATE"
           HEADERS=(-H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GH_HANDOVER_TOKEN" -H "X-GitHub-Api-Version: 2022-11-28")
           STATE="$(curl -fsS --retry 3 "${HEADERS[@]}" "$API" | jq -r '.value // ""' || true)"
-          if [[ "$STATE" != "$SESSION_ID:PREPARING" && "$STATE" != "$SESSION_ID:READY" ]]; then
+          if [[ "$STATE" != "$SESSION_ID:PREPARING" && "$STATE" != "$SESSION_ID:READY" && "$STATE" != "$SESSION_ID:GO" ]]; then
             echo "Not marking failure: session was superseded or already handed over ($STATE)."
             exit 0
           fi
