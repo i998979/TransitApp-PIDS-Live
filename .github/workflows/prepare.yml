@@ -93,6 +93,27 @@ jobs:
       - name: Prepare and take over stream
         run: bash ./scripts/stream.sh
 
+      - name: Report prepare failure
+        if: always() && inputs.session_id != ''
+        env:
+          SESSION_ID: ${{ inputs.session_id }}
+          JOB_STATUS: ${{ job.status }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$JOB_STATUS" == "success" ]]; then exit 0; fi
+          API="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/variables/PIDS_HANDOVER_STATE"
+          HEADERS=(-H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GH_HANDOVER_TOKEN" -H "X-GitHub-Api-Version: 2022-11-28")
+          STATE="$(curl -fsS --retry 3 "${HEADERS[@]}" "$API" | jq -r '.value // ""' || true)"
+          if [[ "$STATE" != "$SESSION_ID:PREPARING" && "$STATE" != "$SESSION_ID:READY" ]]; then
+            echo "Not marking failure: session was superseded or already handed over ($STATE)."
+            exit 0
+          fi
+          BODY="$(jq -nc --arg value "$SESSION_ID:FAILED" '{name:"PIDS_HANDOVER_STATE",value:$value}')"
+          CODE="$(curl -sS --retry 3 "${HEADERS[@]}" -o /tmp/state-response -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' --data "$BODY" "$API")"
+          if [[ "$CODE" != "204" ]]; then cat /tmp/state-response; echo "Could not report FAILED (HTTP $CODE)."; exit 1; fi
+          echo "Reported prepare failure for $SESSION_ID."
+
       - name: Diagnostics
         if: always()
         run: |
