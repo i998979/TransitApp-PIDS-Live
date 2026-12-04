@@ -384,7 +384,7 @@ while true; do
     echo "Prepare attempt $PREPARE_FAILURES failed; retaining current stream."
     NEXT_SESSION_ID="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-retry-${PREPARE_FAILURES}-$(date +%s)"
     set_handover_state "$NEXT_SESSION_ID:PREPARING"
-    while ! dispatch_prepare "$NEXT_SESSION_ID"; do
+    while ! dispatch_prepare "$NEXT_SESSION_ID" "$NEXT_ENDPOINT"; do
       echo "Prepare dispatch failed; retrying in 30s while current stream remains active."
       if ! ffmpeg_check_health && ! restart_ffmpeg; then
         echo "Current stream recovery failed; cannot safely hand over."
