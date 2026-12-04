@@ -11,6 +11,14 @@ on:
         required: false
         default: "false"
         type: string
+      handover_endpoint:
+        description: "Ingest endpoint for fallback worker"
+        required: false
+        default: "PRIMARY"
+        type: choice
+        options:
+          - PRIMARY
+          - BACKUP
   schedule:
     - cron: "0 */6 * * *"
 
@@ -35,6 +43,7 @@ jobs:
       SESSION_MINUTES: "15"
       HANDOVER_LEAD_MINUTES: "5"
       HANDOVER_FALLBACK: ${{ inputs.handover_fallback || 'false' }}
+      HANDOVER_ENDPOINT: ${{ inputs.handover_endpoint || 'PRIMARY' }}
       GH_HANDOVER_TOKEN: ${{ secrets.GH_HANDOVER_TOKEN }}
       PLAYWRIGHT_VERSION: "1.56.1"
 
