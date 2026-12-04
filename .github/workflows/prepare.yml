@@ -7,6 +7,13 @@ on:
         description: "Handover session identifier"
         required: true
         type: string
+      endpoint:
+        description: "YouTube ingest endpoint for the prepared worker"
+        required: true
+        type: choice
+        options:
+          - PRIMARY
+          - BACKUP
 
 permissions:
   contents: read
@@ -26,6 +33,7 @@ jobs:
       HANDOVER_LEAD_MINUTES: "5"
       HANDOVER_ROLE: "PREPARE"
       HANDOVER_SESSION_ID: ${{ inputs.session_id }}
+      HANDOVER_ENDPOINT: ${{ inputs.endpoint }}
       PLAYWRIGHT_VERSION: "1.56.1"
 
     steps:
