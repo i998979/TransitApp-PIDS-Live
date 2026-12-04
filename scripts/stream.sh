@@ -188,7 +188,6 @@ start_ffmpeg() {
     -i "${DISPLAY}.0" \
     -f pulse \
     -i "$AUDIO_SOURCE" \
-    -t "$1" \
     -map 0:v:0 \
     -map 1:a:0 \
     -c:v libx264 \
@@ -212,21 +211,13 @@ start_ffmpeg() {
 restart_ffmpeg() {
   local remaining delay status
   while (( FFMPEG_RESTARTS < MAX_FFMPEG_RESTARTS )); do
-    remaining=$((SESSION_DEADLINE - SECONDS))
-    if (( remaining <= 0 )); then
-      echo "No session time remains; cannot restart FFmpeg."
-      return 1
-    fi
-
     FFMPEG_RESTARTS=$((FFMPEG_RESTARTS + 1))
     delay=$((FFMPEG_RESTART_DELAY * (2 ** (FFMPEG_RESTARTS - 1))))
-    echo "Attempting FFmpeg recovery ($FFMPEG_RESTARTS/$MAX_FFMPEG_RESTARTS) in ${delay}s; ${remaining}s remain."
+    echo "Attempting FFmpeg recovery ($FFMPEG_RESTARTS/$MAX_FFMPEG_RESTARTS) in ${delay}s."
     tail -n 30 "$FFMPEG_LOG" || true
     sleep "$delay"
 
-    remaining=$((SESSION_DEADLINE - SECONDS))
-    (( remaining > 0 )) || return 1
-    start_ffmpeg "$remaining"
+    start_ffmpeg
     sleep 8
     if ffmpeg_is_running; then
       echo "FFmpeg recovery process started."
@@ -264,16 +255,14 @@ if [[ "$HANDOVER_ROLE" == "PREPARE" ]]; then
     sleep 3
   done
   echo "Handover received; starting FFmpeg."
-  start_ffmpeg "$DURATION_SECONDS"
+  start_ffmpeg
 else
-  start_ffmpeg "$DURATION_SECONDS"
+  start_ffmpeg
 fi
 
 STARTED_AT=$SECONDS
-SESSION_DEADLINE=$((STARTED_AT + DURATION_SECONDS))
 PREPARE_DISPATCH_AFTER=60
 HANDOVER_AT=$((STARTED_AT + PREPARE_AT))
-READY_DEADLINE=$((STARTED_AT + DURATION_SECONDS - 60))
 
 # Start preparing the next runner early; its browser/audio setup can take several minutes.
 while (( SECONDS - STARTED_AT < PREPARE_DISPATCH_AFTER )); do
@@ -288,18 +277,15 @@ done
 NEXT_SESSION_ID="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-$(date +%s)"
 echo "Dispatching prepared worker early: $NEXT_SESSION_ID"
 set_handover_state "$NEXT_SESSION_ID:PREPARING"
-if ! dispatch_prepare "$NEXT_SESSION_ID"; then
-  echo "Could not dispatch prepare worker; retaining current stream until its limit."
-  while (( SECONDS < SESSION_DEADLINE )); do
-    if ! ffmpeg_check_health && ! restart_ffmpeg; then
-      echo "FFmpeg failed and recovery was unsuccessful."
-      break
-    fi
-    sleep 5
-  done
-  dispatch_fallback
-  exit 0
-fi
+while ! dispatch_prepare "$NEXT_SESSION_ID"; do
+  echo "Could not dispatch prepare worker; keeping current stream alive and retrying in 30s."
+  if ! ffmpeg_check_health && ! restart_ffmpeg; then
+    echo "FFmpeg failed while prepare dispatch was unavailable; recovery was unsuccessful."
+    dispatch_fallback || true
+    exit 1
+  fi
+  sleep 30
+done
 
 # Keep the current stream alive until the planned handover time.
 while (( SECONDS < HANDOVER_AT )); do
@@ -313,7 +299,7 @@ done
 
 # Give the prepared runner nearly the entire remaining session to become READY.
 READY=0
-while (( SECONDS < READY_DEADLINE )); do
+while true; do
   if [[ "$(get_handover_state 2>/dev/null || true)" == "$NEXT_SESSION_ID:READY" ]]; then
     READY=1
     break
@@ -326,23 +312,10 @@ while (( SECONDS < READY_DEADLINE )); do
   sleep 3
 done
 
-if (( READY )); then
-  echo "Next worker is ready; stopping current FFmpeg before releasing it."
-  kill "$FFMPEG_PID"
-  wait "$FFMPEG_PID" || true
-  FFMPEG_PID=""
-  set_handover_state "$NEXT_SESSION_ID:GO"
-  echo "Handover signal sent."
-  exit 0
-fi
-
-echo "Next worker did not become ready before the safety deadline; retaining current stream."
-while (( SECONDS < SESSION_DEADLINE )); do
-  if ! ffmpeg_check_health && ! restart_ffmpeg; then
-    echo "FFmpeg failed and recovery was unsuccessful."
-    break
-  fi
-  sleep 5
-done
-dispatch_fallback
-echo "Fallback live worker queued."
+echo "Next worker is ready; stopping current FFmpeg before releasing it."
+kill "$FFMPEG_PID"
+wait "$FFMPEG_PID" || true
+FFMPEG_PID=""
+set_handover_state "$NEXT_SESSION_ID:GO"
+echo "Handover signal sent."
+exit 0
