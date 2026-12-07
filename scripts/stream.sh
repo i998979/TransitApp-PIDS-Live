@@ -109,12 +109,14 @@ Xvfb "$DISPLAY" -screen 0 "${VIDEO_WIDTH}x${VIDEO_HEIGHT}x24" -ac +extension RAN
 XVFB_PID=$!
 FFMPEG_PID=""
 BROWSER_PID=""
+CLOCK_MONITOR_PID=""
 FFMPEG_RESTARTS=0
 
 cleanup() {
   set +e
   [[ -n "$FFMPEG_PID" ]] && kill "$FFMPEG_PID" 2>/dev/null
   [[ -n "$BROWSER_PID" ]] && kill "$BROWSER_PID" 2>/dev/null
+  [[ -n "$CLOCK_MONITOR_PID" ]] && kill "$CLOCK_MONITOR_PID" 2>/dev/null
   [[ -n "$XVFB_PID" ]] && kill "$XVFB_PID" 2>/dev/null
   pulseaudio --kill 2>/dev/null
   wait 2>/dev/null
@@ -132,6 +134,8 @@ sleep 3
   --autoplay-policy=no-user-gesture-required \
   --no-first-run \
   --disable-infobars \
+  --remote-debugging-address=127.0.0.1 \
+  --remote-debugging-port=9222 \
   --kiosk \
   --window-size="${VIDEO_WIDTH},${VIDEO_HEIGHT}" \
   "$TARGET_URL" &
@@ -139,6 +143,52 @@ BROWSER_PID=$!
 
 echo "Waiting for the PIDS page to render..."
 sleep 25
+
+# Compare the runner's Hong Kong time with the clock currently rendered by the page.
+# The page clock is the time visible in the captured PIDS panels.
+node <<'NODE' >/tmp/pids-clock-monitor.log 2>&1 &
+const {chromium} = require(process.env.HOME + "/.local/pids-live/node_modules/playwright");
+const format = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Hong_Kong", hour: "2-digit", minute: "2-digit",
+  second: "2-digit", hourCycle: "h23"
+});
+(async () => {
+  let browser = null;
+  while (true) {
+    const workerTime = format.format(new Date());
+    try {
+      if (!browser || !browser.isConnected()) {
+        browser = await chromium.connectOverCDP("http://127.0.0.1:9222", {timeout: 5000});
+      }
+      const pages = browser.contexts().flatMap(context => context.pages());
+      const page = pages.find(candidate => candidate.url().startsWith(process.env.TARGET_URL.split("?")[0]));
+      if (!page) {
+        console.log(`[${workerTime}] Worker Time: ${workerTime} | Output Frame Time: WAITING_FOR_PAGE`);
+      } else {
+        const frameTime = await page.evaluate(() =>
+          document.querySelector(".panel-clock")?.textContent?.trim() || "NOT_RENDERED"
+        );
+        let difference = "N/A";
+        if (/^\\d{2}:\\d{2}$/.test(frameTime)) {
+          const [wh, wm] = workerTime.split(":").map(Number);
+          const [fh, fm] = frameTime.split(":").map(Number);
+          let minutes = (wh * 60 + wm) - (fh * 60 + fm);
+          if (minutes > 720) minutes -= 1440;
+          if (minutes < -720) minutes += 1440;
+          difference = `${minutes >= 0 ? "+" : ""}${minutes} min`;
+        }
+        console.log(`[${workerTime}] Worker Time: ${workerTime} | Output Frame Time: ${frameTime} | Difference: ${difference}`);
+      }
+    } catch (error) {
+      console.log(`[${workerTime}] Worker Time: ${workerTime} | Output Frame Time: UNAVAILABLE | ${error.message}`);
+      browser = null;
+    }
+    await new Promise(resolve => setTimeout(resolve, 5000));
+  }
+})();
+NODE
+CLOCK_MONITOR_PID=$!
+echo "Started visible-frame clock monitor (PID $CLOCK_MONITOR_PID); logging every 5 seconds."
 
 case "$HANDOVER_ENDPOINT" in
   PRIMARY) RTMP_URL="rtmps://a.rtmps.youtube.com:443/live2/${YOUTUBE_STREAM_KEY}" ;;
