@@ -146,7 +146,7 @@ sleep 25
 
 # Compare the runner's Hong Kong time with the clock currently rendered by the page.
 # The page clock is the time visible in the captured PIDS panels.
-node <<'NODE' >/tmp/pids-clock-monitor.log 2>&1 &
+node <<'NODE' 2>&1 &
 const {chromium} = require(process.env.HOME + "/.local/pids-live/node_modules/playwright");
 const format = new Intl.DateTimeFormat("en-GB", {
   timeZone: "Asia/Hong_Kong", hour: "2-digit", minute: "2-digit",
