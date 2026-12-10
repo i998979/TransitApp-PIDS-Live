@@ -56,9 +56,9 @@ get_handover_state() {
 
 set_handover_state() {
   local value="$1"
-  local payload code attempt
+  local payload code attempt=0 delay=5
   payload="$(jq -nc --arg name "PIDS_HANDOVER_STATE" --arg value "$value" '{name:$name,value:$value}')"
-  for attempt in 1 2 3 4 5 6; do
+  while true; do
     code="$(curl --silent --show-error "${CURL_RETRY[@]}" "${api_headers[@]}" -o /tmp/pids-variable-response.json -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' --data "$payload" "$VARIABLE_URL" || true)"
     if [[ "$code" == "204" ]]; then return 0; fi
     if [[ "$code" == "404" ]]; then
@@ -70,14 +70,13 @@ set_handover_state() {
       echo "Handover variable update rejected (HTTP ${code:-unknown})."
       return 1
     fi
-    echo "Handover variable update failed (HTTP ${code:-unknown}); retry $attempt/6."
-    sleep $((attempt * 5))
+    attempt=$((attempt + 1))
+    echo "Handover variable update failed (HTTP ${code:-unknown}); retry $attempt in ${delay}s."
+    sleep "$delay"
+    (( delay < 60 )) && delay=$((delay * 2))
+    (( delay > 60 )) && delay=60
   done
-  cat /tmp/pids-variable-response.json 2>/dev/null || true
-  echo "Could not update handover variable after 6 attempts."
-  return 1
 }
-
 dispatch_prepare() {
   local session_id="$1"
   local endpoint="$2"
@@ -402,8 +401,7 @@ while true; do
       sleep 15
     done
     echo "Handover GO sent; keeping the old stream live until ACTIVE is confirmed."
-    ACTIVE_DEADLINE=$((SECONDS + 90))
-    while (( SECONDS < ACTIVE_DEADLINE )); do
+    while true; do
       CURRENT_STATE="$(get_handover_state 2>/dev/null || true)"
       if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:ACTIVE" ]]; then
         echo "New worker confirmed ACTIVE; stopping the old stream."
@@ -423,22 +421,6 @@ while true; do
       fi
       sleep 3
     done
-    CURRENT_STATE="$(get_handover_state 2>/dev/null || true)"
-    if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:ACTIVE" ]]; then
-      echo "New worker confirmed ACTIVE; stopping the old stream."
-      kill "$FFMPEG_PID"
-      wait "$FFMPEG_PID" || true
-      FFMPEG_PID=""
-      exit 0
-    fi
-    if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:GO" || "$CURRENT_STATE" == "$NEXT_SESSION_ID:READY" ]]; then
-      echo "New worker did not confirm ACTIVE; marking this handover ABORTED without stopping the current stream."
-      while ! set_handover_state "$NEXT_SESSION_ID:ABORTED"; do
-        echo "Could not publish ABORTED; current stream remains live. Retrying in 15s."
-        sleep 15
-      done
-      CURRENT_STATE="$NEXT_SESSION_ID:ABORTED"
-    fi
   fi
 
   if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:FAILED" || "$CURRENT_STATE" == "$NEXT_SESSION_ID:ABORTED" ]]; then
