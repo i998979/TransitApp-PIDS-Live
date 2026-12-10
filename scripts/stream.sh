@@ -56,17 +56,26 @@ get_handover_state() {
 
 set_handover_state() {
   local value="$1"
-  local payload
+  local payload code attempt
   payload="$(jq -nc --arg name "PIDS_HANDOVER_STATE" --arg value "$value" '{name:$name,value:$value}')"
-  local code
-  code="$(curl --silent --show-error "${CURL_RETRY[@]}" "${api_headers[@]}" -o /tmp/pids-variable-response.json -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' --data "$payload" "$VARIABLE_URL")"
-  if [[ "$code" == "404" ]]; then
-    curl --silent --show-error --fail "${CURL_RETRY[@]}" "${api_headers[@]}" -X POST -H 'Content-Type: application/json' --data "$payload" "$API_BASE/actions/variables" >/dev/null
-  elif [[ "$code" != "204" ]]; then
-    cat /tmp/pids-variable-response.json
-    echo "Failed to update handover variable (HTTP $code)."
-    return 1
-  fi
+  for attempt in 1 2 3 4 5 6; do
+    code="$(curl --silent --show-error "${CURL_RETRY[@]}" "${api_headers[@]}" -o /tmp/pids-variable-response.json -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' --data "$payload" "$VARIABLE_URL" || true)"
+    if [[ "$code" == "204" ]]; then return 0; fi
+    if [[ "$code" == "404" ]]; then
+      code="$(curl --silent --show-error "${CURL_RETRY[@]}" "${api_headers[@]}" -o /tmp/pids-variable-response.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data "$payload" "$API_BASE/actions/variables" || true)"
+      if [[ "$code" == "201" || "$code" == "204" ]]; then return 0; fi
+    fi
+    if [[ "$code" != "000" && "$code" != "429" && ! "$code" =~ ^5[0-9][0-9]$ ]]; then
+      cat /tmp/pids-variable-response.json 2>/dev/null || true
+      echo "Handover variable update rejected (HTTP ${code:-unknown})."
+      return 1
+    fi
+    echo "Handover variable update failed (HTTP ${code:-unknown}); retry $attempt/6."
+    sleep $((attempt * 5))
+  done
+  cat /tmp/pids-variable-response.json 2>/dev/null || true
+  echo "Could not update handover variable after 6 attempts."
+  return 1
 }
 
 dispatch_prepare() {
@@ -382,54 +391,57 @@ PREPARE_FAILURES=0
 while true; do
   CURRENT_STATE="$(get_handover_state 2>/dev/null || true)"
   if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:READY" ]]; then
-    echo "Next worker passed preparation; handing over."
-    kill "$FFMPEG_PID"
-    wait "$FFMPEG_PID" || true
-    FFMPEG_PID=""
-    set_handover_state "$NEXT_SESSION_ID:GO"
-    echo "Handover GO sent; waiting for the new worker to confirm ACTIVE."
+    echo "Next worker passed preparation; requesting handover while keeping the current stream live."
+    while ! set_handover_state "$NEXT_SESSION_ID:GO"; do
+      echo "GO could not be published; current stream remains active. Retrying in 15s."
+      if ! ffmpeg_check_health && ! restart_ffmpeg; then
+        echo "Current stream failed while GO publication was unavailable."
+        dispatch_fallback || true
+        exit 1
+      fi
+      sleep 15
+    done
+    echo "Handover GO sent; keeping the old stream live until ACTIVE is confirmed."
     ACTIVE_DEADLINE=$((SECONDS + 90))
     while (( SECONDS < ACTIVE_DEADLINE )); do
       CURRENT_STATE="$(get_handover_state 2>/dev/null || true)"
       if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:ACTIVE" ]]; then
-        echo "New worker confirmed ACTIVE; ending this worker."
+        echo "New worker confirmed ACTIVE; stopping the old stream."
+        kill "$FFMPEG_PID"
+        wait "$FFMPEG_PID" || true
+        FFMPEG_PID=""
         exit 0
       fi
-      if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:FAILED" ]]; then
-        echo "New worker failed after GO; reclaiming the stream on this worker."
+      if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:FAILED" || "$CURRENT_STATE" == "$NEXT_SESSION_ID:ABORTED" ]]; then
+        echo "New worker did not take over; retaining the current stream."
         break
+      fi
+      if ! ffmpeg_check_health && ! restart_ffmpeg; then
+        echo "Current stream failed while waiting for ACTIVE."
+        dispatch_fallback || true
+        exit 1
       fi
       sleep 3
     done
     CURRENT_STATE="$(get_handover_state 2>/dev/null || true)"
-    if [[ "$CURRENT_STATE" != "$NEXT_SESSION_ID:ACTIVE" ]]; then
-      echo "New worker did not confirm ACTIVE; reclaiming the stream."
-      set_handover_state "$NEXT_SESSION_ID:ABORTED"
-      FFMPEG_RESTARTS=0
-      if ! restart_ffmpeg; then
-        echo "Unable to reclaim the stream after failed handover."
-        dispatch_fallback || true
-        exit 1
-      fi
-      # Continue as the active worker and start another prepare cycle.
-      HANDOVER_ROLE="ACTIVE"
-      NEXT_SESSION_ID="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-recovery-$(date +%s)"
-      set_handover_state "$NEXT_SESSION_ID:PREPARING"
-      while ! dispatch_prepare "$NEXT_SESSION_ID" "$NEXT_ENDPOINT"; do
-        echo "Recovery prepare dispatch failed; retrying in 30s."
-        if ! ffmpeg_check_health && ! restart_ffmpeg; then
-          echo "Stream failed while retrying recovery dispatch."
-          dispatch_fallback || true
-          exit 1
-        fi
-        sleep 30
+    if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:ACTIVE" ]]; then
+      echo "New worker confirmed ACTIVE; stopping the old stream."
+      kill "$FFMPEG_PID"
+      wait "$FFMPEG_PID" || true
+      FFMPEG_PID=""
+      exit 0
+    fi
+    if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:GO" || "$CURRENT_STATE" == "$NEXT_SESSION_ID:READY" ]]; then
+      echo "New worker did not confirm ACTIVE; marking this handover ABORTED without stopping the current stream."
+      while ! set_handover_state "$NEXT_SESSION_ID:ABORTED"; do
+        echo "Could not publish ABORTED; current stream remains live. Retrying in 15s."
+        sleep 15
       done
-      echo "Recovered stream is active; prepare retry dispatched: $NEXT_SESSION_ID"
-      continue
+      CURRENT_STATE="$NEXT_SESSION_ID:ABORTED"
     fi
   fi
 
-  if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:FAILED" ]]; then
+  if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:FAILED" || "$CURRENT_STATE" == "$NEXT_SESSION_ID:ABORTED" ]]; then
     PREPARE_FAILURES=$((PREPARE_FAILURES + 1))
     echo "Prepare attempt $PREPARE_FAILURES failed; retaining current stream."
     NEXT_SESSION_ID="${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-1}-retry-${PREPARE_FAILURES}-$(date +%s)"
