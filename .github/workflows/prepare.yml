@@ -118,8 +118,12 @@ jobs:
             exit 0
           fi
           BODY="$(jq -nc --arg value "$SESSION_ID:FAILED" '{name:"PIDS_HANDOVER_STATE",value:$value}')"
-          CODE="$(curl -sS --retry 3 "${HEADERS[@]}" -o /tmp/state-response -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' --data "$BODY" "$API")"
-          if [[ "$CODE" != "204" ]]; then cat /tmp/state-response; echo "Could not report FAILED (HTTP $CODE)."; exit 1; fi
+          CODE="$(curl -sS --fail-with-body --retry 5 --retry-all-errors --retry-delay 2 --retry-max-time 90 "${HEADERS[@]}" -o /tmp/state-response -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' --data "$BODY" "$API" || true)"
+          if [[ "$CODE" != "204" ]]; then
+            echo "Could not report FAILED after retries (HTTP ${CODE:-unknown})."
+            cat /tmp/state-response 2>/dev/null || true
+            exit 1
+          fi
           echo "Reported prepare failure for $SESSION_ID."
 
       - name: Diagnostics
