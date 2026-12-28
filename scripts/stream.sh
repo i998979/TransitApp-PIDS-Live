@@ -284,7 +284,11 @@ restart_ffmpeg() {
   local delay status
   while true; do
     FFMPEG_RESTARTS=$((FFMPEG_RESTARTS + 1))
-    delay=$((FFMPEG_RESTART_DELAY * (2 ** (FFMPEG_RESTARTS - 1))))
+    if (( FFMPEG_RESTARTS <= 4 )); then
+      delay=$((FFMPEG_RESTART_DELAY * (2 ** (FFMPEG_RESTARTS - 1))))
+    else
+      delay=60
+    fi
     (( delay > 60 )) && delay=60
     echo "Attempting FFmpeg recovery (attempt $FFMPEG_RESTARTS; next retry in ${delay}s)."
     tail -n 30 "$FFMPEG_LOG" || true
