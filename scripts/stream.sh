@@ -69,9 +69,8 @@ set_handover_state() {
       if [[ "$code" == "201" || "$code" == "204" ]]; then return 0; fi
     fi
     if [[ "$code" != "000" && "$code" != "429" && ! "$code" =~ ^5[0-9][0-9]$ ]]; then
+      echo "Handover variable update rejected (HTTP ${code:-unknown}); keeping the current stream alive and retrying."
       cat /tmp/pids-variable-response.json 2>/dev/null || true
-      echo "Handover variable update rejected (HTTP ${code:-unknown})."
-      return 1
     fi
     attempt=$((attempt + 1))
     echo "Handover variable update failed (HTTP ${code:-unknown}); retry $attempt in ${delay}s."
