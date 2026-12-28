@@ -49,9 +49,12 @@ VARIABLE_URL="$API_BASE/actions/variables/PIDS_HANDOVER_STATE"
 api_headers=(-H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GH_HANDOVER_TOKEN" -H "X-GitHub-Api-Version: 2022-11-28")
 
 CURL_RETRY=(--connect-timeout 10 --max-time 30 --retry 3 --retry-delay 2 --retry-all-errors)
+CURL_READ_RETRY=(--connect-timeout 5 --max-time 10 --retry 1 --retry-delay 1 --retry-all-errors)
+HANDOVER_PREPARE_TIMEOUT_SECONDS="${HANDOVER_PREPARE_TIMEOUT_SECONDS:-720}"
+HANDOVER_ACTIVE_TIMEOUT_SECONDS="${HANDOVER_ACTIVE_TIMEOUT_SECONDS:-180}"
 
 get_handover_state() {
-  curl --silent --show-error --fail "${CURL_RETRY[@]}" "${api_headers[@]}" "$VARIABLE_URL" | jq -er '.value'
+  curl --silent --show-error --fail "${CURL_READ_RETRY[@]}" "${api_headers[@]}" "$VARIABLE_URL" | jq -er '.value'
 }
 
 set_handover_state() {
@@ -279,11 +282,12 @@ start_ffmpeg() {
 }
 
 restart_ffmpeg() {
-  local remaining delay status
-  while (( FFMPEG_RESTARTS < MAX_FFMPEG_RESTARTS )); do
+  local delay status
+  while true; do
     FFMPEG_RESTARTS=$((FFMPEG_RESTARTS + 1))
     delay=$((FFMPEG_RESTART_DELAY * (2 ** (FFMPEG_RESTARTS - 1))))
-    echo "Attempting FFmpeg recovery ($FFMPEG_RESTARTS/$MAX_FFMPEG_RESTARTS) in ${delay}s."
+    (( delay > 60 )) && delay=60
+    echo "Attempting FFmpeg recovery (attempt $FFMPEG_RESTARTS; next retry in ${delay}s)."
     tail -n 30 "$FFMPEG_LOG" || true
     sleep "$delay"
 
@@ -294,15 +298,11 @@ restart_ffmpeg() {
       return 0
     fi
 
+    status=unknown
     wait "$FFMPEG_PID" || status=$?
-    status=${status:-unknown}
-    echo "FFmpeg recovery attempt exited (status $status)."
+    echo "FFmpeg recovery attempt exited (status $status); retrying."
     FFMPEG_PID=""
-    unset status
   done
-
-  echo "FFmpeg recovery attempts exhausted."
-  return 1
 }
 
 if [[ "$HANDOVER_ROLE" == "PREPARE" ]]; then
@@ -366,13 +366,10 @@ echo "Dispatching prepared worker for $NEXT_ENDPOINT ingest: $NEXT_SESSION_ID"
 set_handover_state "$NEXT_SESSION_ID:PREPARING"
 while ! dispatch_prepare "$NEXT_SESSION_ID" "$NEXT_ENDPOINT"; do
   echo "Could not dispatch prepare worker; keeping current stream alive and retrying in 30s."
-  if ! ffmpeg_check_health && ! restart_ffmpeg; then
-    echo "FFmpeg failed while prepare dispatch was unavailable; recovery was unsuccessful."
-    dispatch_fallback || true
-    exit 1
-  fi
+  if ! ffmpeg_check_health; then restart_ffmpeg; fi
   sleep 30
 done
+PREPARE_DEADLINE=$((SECONDS + HANDOVER_PREPARE_TIMEOUT_SECONDS))
 
 # Keep the current stream alive until the planned handover time.
 while (( SECONDS < HANDOVER_AT )); do
@@ -389,6 +386,12 @@ done
 PREPARE_FAILURES=0
 while true; do
   CURRENT_STATE="$(get_handover_state 2>/dev/null || true)"
+  if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:PREPARING" ]] && (( SECONDS >= PREPARE_DEADLINE )); then
+    echo "Prepare worker did not report READY within ${HANDOVER_PREPARE_TIMEOUT_SECONDS}s; aborting this attempt."
+    set_handover_state "$NEXT_SESSION_ID:ABORTED"
+    CURRENT_STATE="$NEXT_SESSION_ID:ABORTED"
+  fi
+
   if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:READY" ]]; then
     echo "Next worker passed preparation; requesting handover while keeping the current stream live."
     while ! set_handover_state "$NEXT_SESSION_ID:GO"; do
@@ -401,6 +404,7 @@ while true; do
       sleep 15
     done
     echo "Handover GO sent; keeping the old stream live until ACTIVE is confirmed."
+    ACTIVE_DEADLINE=$((SECONDS + HANDOVER_ACTIVE_TIMEOUT_SECONDS))
     while true; do
       CURRENT_STATE="$(get_handover_state 2>/dev/null || true)"
       if [[ "$CURRENT_STATE" == "$NEXT_SESSION_ID:ACTIVE" ]]; then
@@ -414,11 +418,29 @@ while true; do
         echo "New worker did not take over; retaining the current stream."
         break
       fi
-      if ! ffmpeg_check_health && ! restart_ffmpeg; then
-        echo "Current stream failed while waiting for ACTIVE."
-        dispatch_fallback || true
-        exit 1
+      if (( SECONDS >= ACTIVE_DEADLINE )); then
+        # Only abort if the shared state still belongs to this session and is
+        # still GO. Never overwrite a newer worker's state.
+        LATEST_STATE="$(get_handover_state 2>/dev/null || true)"
+        if [[ "$LATEST_STATE" == "$NEXT_SESSION_ID:ACTIVE" ]]; then
+          echo "New worker became ACTIVE at the deadline; stopping the old stream."
+          kill "$FFMPEG_PID"
+          wait "$FFMPEG_PID" || true
+          FFMPEG_PID=""
+          exit 0
+        elif [[ "$LATEST_STATE" == "$NEXT_SESSION_ID:GO" ]]; then
+          echo "Worker did not confirm ACTIVE within ${HANDOVER_ACTIVE_TIMEOUT_SECONDS}s; aborting and retrying without stopping the old stream."
+          set_handover_state "$NEXT_SESSION_ID:ABORTED"
+          break
+        elif [[ "$LATEST_STATE" == "$NEXT_SESSION_ID:FAILED" || "$LATEST_STATE" == "$NEXT_SESSION_ID:ABORTED" ]]; then
+          echo "Prepare worker failed at the handover deadline; retaining the current stream."
+          break
+        else
+          echo "Handover state is unavailable or has changed; retaining the current stream and checking again."
+          ACTIVE_DEADLINE=$((SECONDS + 30))
+        fi
       fi
+      if ! ffmpeg_check_health; then restart_ffmpeg; fi
       sleep 3
     done
   fi
@@ -430,19 +452,13 @@ while true; do
     set_handover_state "$NEXT_SESSION_ID:PREPARING"
     while ! dispatch_prepare "$NEXT_SESSION_ID" "$NEXT_ENDPOINT"; do
       echo "Prepare dispatch failed; retrying in 30s while current stream remains active."
-      if ! ffmpeg_check_health && ! restart_ffmpeg; then
-        echo "Current stream recovery failed; cannot safely hand over."
-        exit 1
-      fi
+      if ! ffmpeg_check_health; then restart_ffmpeg; fi
       sleep 30
     done
+    PREPARE_DEADLINE=$((SECONDS + HANDOVER_PREPARE_TIMEOUT_SECONDS))
     continue
   fi
 
-  if ! ffmpeg_check_health && ! restart_ffmpeg; then
-    echo "Current FFmpeg failed while waiting for the next worker; recovery was unsuccessful."
-    dispatch_fallback || true
-    exit 1
-  fi
+  if ! ffmpeg_check_health; then restart_ffmpeg; fi
   sleep 3
 done
