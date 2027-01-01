@@ -50,7 +50,7 @@ api_headers=(-H "Accept: application/vnd.github+json" -H "Authorization: Bearer 
 
 CURL_RETRY=(--connect-timeout 10 --max-time 30 --retry 3 --retry-delay 2 --retry-all-errors)
 CURL_READ_RETRY=(--connect-timeout 5 --max-time 10 --retry 1 --retry-delay 1 --retry-all-errors)
-HANDOVER_PREPARE_TIMEOUT_SECONDS="${HANDOVER_PREPARE_TIMEOUT_SECONDS:-720}"
+HANDOVER_PREPARE_TIMEOUT_SECONDS="${HANDOVER_PREPARE_TIMEOUT_SECONDS:-1800}"
 HANDOVER_ACTIVE_TIMEOUT_SECONDS="${HANDOVER_ACTIVE_TIMEOUT_SECONDS:-180}"
 
 get_handover_state() {
