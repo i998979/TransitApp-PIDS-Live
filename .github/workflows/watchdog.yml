@@ -1,0 +1,51 @@
+name: PIDS Stream Watchdog
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: pids-youtube-watchdog
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check stream workers and recover if none are running
+        env:
+          GH_HANDOVER_TOKEN: ${{ secrets.GH_HANDOVER_TOKEN }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          : "${GH_HANDOVER_TOKEN:?GH_HANDOVER_TOKEN secret is required}"
+          API="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          HEADERS=(
+            -H "Accept: application/vnd.github+json"
+            -H "Authorization: Bearer ${GH_HANDOVER_TOKEN}"
+            -H "X-GitHub-Api-Version: 2022-11-28"
+          )
+
+          # Both workflows can own the active FFmpeg process after a handover.
+          # Never start a replacement while either worker is still running.
+          LIVE_COUNT="$(curl --silent --show-error --fail --retry 3 --retry-all-errors "${HEADERS[@]}"             "${API}/actions/workflows/live.yml/runs?status=in_progress&per_page=100" |
+            jq -er '.total_count')"
+          PREPARE_COUNT="$(curl --silent --show-error --fail --retry 3 --retry-all-errors "${HEADERS[@]}"             "${API}/actions/workflows/prepare.yml/runs?status=in_progress&per_page=100" |
+            jq -er '.total_count')"
+
+          TOTAL=$((LIVE_COUNT + PREPARE_COUNT))
+          if (( TOTAL > 0 )); then
+            echo "Stream worker(s) still running: live=${LIVE_COUNT}, prepare=${PREPARE_COUNT}; no replacement dispatched."
+            exit 0
+          fi
+
+          echo "No live or prepare worker is running; dispatching a fresh PRIMARY stream worker."
+          PAYLOAD="$(jq -nc '{ref:"main",inputs:{handover_fallback:"true",handover_endpoint:"PRIMARY"}}')"
+          curl --silent --show-error --fail --retry 3 --retry-all-errors             "${HEADERS[@]}" -X POST -H "Content-Type: application/json"             --data "${PAYLOAD}" "${API}/actions/workflows/live.yml/dispatches"
+          echo "Recovery workflow dispatch accepted."
